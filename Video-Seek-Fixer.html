@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MP4 Seek Fixer (Client-Side WASM)</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-hover: #0284c7;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      padding: 24px;
+    }
+    .wrap {
+      max-width: 860px;
+      margin: 0 auto;
+    }
+    h1 { margin: 0 0 6px; font-size: 1.5rem; }
+    .sub { color: var(--muted); margin: 0 0 20px; font-size: 0.95rem; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      margin-bottom: 16px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+    }
+    label {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    input, select, button {
+      font: inherit;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0b1220;
+      color: var(--text);
+      padding: 9px 11px;
+    }
+    button {
+      background: var(--accent);
+      color: #061321;
+      border: none;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) { background: var(--accent-hover); color: #fff; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 14px; }
+    .status { font-size: 0.9rem; color: var(--muted); }
+    .bar-wrap {
+      width: 100%;
+      height: 10px;
+      background: #0b1220;
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 10px;
+      border: 1px solid var(--border);
+    }
+    .bar {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 0.2s ease;
+    }
+    pre {
+      background: #060b14;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      max-height: 220px;
+      overflow: auto;
+      font-size: 0.78rem;
+      color: #cbd5e1;
+      margin: 10px 0 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    video {
+      width: 100%;
+      max-height: 380px;
+      background: #000;
+      border-radius: 8px;
+      margin-top: 10px;
+    }
+    .note { font-size: 0.82rem; color: var(--warn); margin-top: 8px; }
+    a.dl {
+      display: inline-block;
+      padding: 9px 14px;
+      background: var(--ok);
+      color: #052e16;
+      text-decoration: none;
+      font-weight: 700;
+      border-radius: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>MP4 Seek & Keyframe Fixer</h1>
+    <p class="sub">
+      Runs locally in your browser via WebAssembly (ffmpeg.wasm). Your video is not uploaded to a server.
+    </p>
+
+    <div class="card">
+      <label>
+        Select MP4 Screen Recording
+        <input id="fileInput" type="file" accept="video/mp4,video/*" />
+      </label>
+
+      <div class="grid">
+        <label>
+          Fix Mode
+          <select id="mode">
+            <option value="reencode" selected>Re-encode (CFR + tight keyframes)</option>
+            <option value="remux">Remux only (fast +faststart test)</option>
+          </select>
+        </label>
+        <label>
+          Target FPS (CFR)
+          <input id="fps" type="number" min="10" max="60" value="30" />
+        </label>
+        <label>
+          Keyframe Interval (sec)
+          <input id="gopSec" type="number" min="0.5" max="10" step="0.5" value="2" />
+        </label>
+        <label>
+          CRF (lower = sharper, bigger)
+          <input id="crf" type="number" min="16" max="32" value="22" />
+        </label>
+      </div>
+
+      <div class="row">
+        <button id="runBtn" disabled>Fix Video</button>
+        <span id="status" class="status">Select an MP4 file to start.</span>
+      </div>
+
+      <div class="bar-wrap"><div id="progressBar" class="bar"></div></div>
+      <div id="envNote" class="note"></div>
+      <pre id="logs"></pre>
+    </div>
+
+    <div class="card" id="resultCard" style="display:none;">
+      <strong>Preview & Download (test scrubbing the seek bar)</strong>
+      <video id="preview" controls preload="metadata"></video>
+      <div class="row">
+        <a id="downloadLink" class="dl" download="fixed_seek.mp4">Download Fixed MP4</a>
+      </div>
+    </div>
+  </div>
+
+  <script type="module">
+    const CDN_BASE = "https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.15/dist/esm";
+    const CORE_BASE = "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm";
+
+    const fileInput = document.getElementById("fileInput");
+    const runBtn = document.getElementById("runBtn");
+    const statusEl = document.getElementById("status");
+    const barEl = document.getElementById("progressBar");
+    const logsEl = document.getElementById("logs");
+    const envNoteEl = document.getElementById("envNote");
+    const resultCard = document.getElementById("resultCard");
+    const previewEl = document.getElementById("preview");
+    const downloadLink = document.getElementById("downloadLink");
+
+    let ffmpeg = null;
+    let outputUrl = null;
+
+    function log(msg) {
+      logsEl.textContent += msg + "\n";
+      logsEl.scrollTop = logsEl.scrollHeight;
+    }
+
+    if (location.protocol === "file:") {
+      envNoteEl.textContent =
+        "Tip: Browsers often block WASM/module workers on file:// URLs. Serve this folder via a local HTTP server (e.g., python -m http.server 8080).";
+    }
+
+    fileInput.addEventListener("change", () => {
+      runBtn.disabled = !fileInput.files.length;
+      statusEl.textContent = fileInput.files.length
+        ? `Ready: ${fileInput.files[0].name} (${(fileInput.files[0].size / (1024 * 1024)).toFixed(1)} MB)`
+        : "Select an MP4 file to start.";
+    });
+
+async function ensureFFmpeg() {
+  if (ffmpeg) return ffmpeg;
+  statusEl.textContent = "Loading ffmpeg.wasm core (~30 MB first time)...";
+
+  const { FFmpeg } = await import(`${CDN_BASE}/index.js`);
+  const { toBlobURL } = await import(
+    "https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.2/dist/esm/index.js"
+  );
+
+  // Create a same-origin Blob URL for the worker so Chrome/Edge/Brave allow it
+  const workerCode = `import "${CDN_BASE}/worker.js";`;
+  const classWorkerURL = URL.createObjectURL(
+    new Blob([workerCode], { type: "text/javascript" })
+  );
+
+  ffmpeg = new FFmpeg();
+  ffmpeg.on("log", ({ message }) => log(message));
+  ffmpeg.on("progress", ({ progress }) => {
+    const pct = Math.max(0, Math.min(100, Math.round((progress || 0) * 100)));
+    barEl.style.width = `${pct}%`;
+    statusEl.textContent = `Processing... ${pct}%`;
+  });
+
+  await ffmpeg.load({
+    classWorkerURL,
+    coreURL: await toBlobURL(`${CORE_BASE}/ffmpeg-core.js`, "text/javascript"),
+    wasmURL: await toBlobURL(`${CORE_BASE}/ffmpeg-core.wasm`, "application/wasm"),
+  });
+
+  return ffmpeg;
+}
+
+    runBtn.addEventListener("click", async () => {
+      const file = fileInput.files[0];
+      if (!file) return;
+
+      runBtn.disabled = true;
+      logsEl.textContent = "";
+      barEl.style.width = "0%";
+      resultCard.style.display = "none";
+      if (outputUrl) {
+        URL.revokeObjectURL(outputUrl);
+        outputUrl = null;
+      }
+
+      try {
+        const ff = await ensureFFmpeg();
+        const inputName = "input.mp4";
+        const outputName = "output.mp4";
+
+        statusEl.textContent = "Reading file into browser memory...";
+        const data = new Uint8Array(await file.arrayBuffer());
+        await ff.writeFile(inputName, data);
+
+        const mode = document.getElementById("mode").value;
+        const fps = Math.max(10, Math.min(60, Number(document.getElementById("fps").value) || 30));
+        const gopSec = Math.max(0.5, Math.min(10, Number(document.getElementById("gopSec").value) || 2));
+        const crf = Math.max(16, Math.min(32, Number(document.getElementById("crf").value) || 22));
+        const gopFrames = Math.max(1, Math.round(fps * gopSec));
+
+        const args =
+          mode === "remux"
+            ? ["-fflags", "+genpts", "-i", inputName, "-c", "copy", "-movflags", "+faststart", outputName]
+            : [
+                "-fflags", "+genpts",
+                "-i", inputName,
+                "-c:v", "libx264",
+                "-preset", "veryfast",
+                "-crf", String(crf),
+                "-r", String(fps),
+                "-fps_mode", "cfr",
+                "-g", String(gopFrames),
+                "-keyint_min", String(gopFrames),
+                "-sc_threshold", "0",
+                "-pix_fmt", "yuv420p",
+                "-movflags", "+faststart",
+                "-c:a", "aac",
+                "-b:a", "128k",
+                outputName,
+              ];
+
+        log("Running: ffmpeg " + args.join(" "));
+        statusEl.textContent = "Encoding video (this can take a few minutes for ~100 MB)...";
+        await ff.exec(args);
+
+        const outData = await ff.readFile(outputName);
+        const blob = new Blob([outData.buffer], { type: "video/mp4" });
+        outputUrl = URL.createObjectURL(blob);
+
+        previewEl.src = outputUrl;
+        const baseName = file.name.replace(/\.[^.]+$/, "");
+        downloadLink.href = outputUrl;
+        downloadLink.download = `${baseName}_fixed_seek.mp4`;
+        resultCard.style.display = "block";
+        barEl.style.width = "100%";
+        statusEl.textContent = `Done! Output size: ${(blob.size / (1024 * 1024)).toFixed(1)} MB.`;
+      } catch (err) {
+        console.error(err);
+        log("ERROR: " + (err?.message || String(err)));
+        statusEl.textContent = "Failed — see logs below (try Remux first or lower resolution/duration).";
+      } finally {
+        runBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
